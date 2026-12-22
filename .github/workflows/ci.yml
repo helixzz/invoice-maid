@@ -35,7 +35,7 @@ jobs:
           . .venv/bin/activate
           pip install --upgrade pip
           pip install -e ".[dev]"
-          pip install sqlite-vec pyzbar easyofd || echo "Optional native deps unavailable — tests will skip affected paths"
+          pip install sqlite-vec pyzbar zxing-cpp easyofd || echo "Optional native deps unavailable — tests will skip affected paths"
 
       - name: Run backend tests with coverage
         env:

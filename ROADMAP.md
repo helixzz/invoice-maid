@@ -1,5 +1,11 @@
 # Roadmap
 
+## v2.4.2 — Released
+
+**Theme:** Resilient Thermal-Receipt QR Decoding. Upgrades offline receipt decoding with `zxing-cpp` + `pyzbar` dual engines, illumination flattening, isotropic & directional morphological gap closing across missing thermal print lines, and VLM `qr_bbox_1000` tight crop + upscale retry. See [CHANGELOG.md](CHANGELOG.md#242---2026-12-23).
+
+---
+
 ## v2.4.1 — Released
 
 **Theme:** Up-to-date GitHub Documentation & Fresh v2.4 WebUI Screenshots. Completely rewrites `README.md` and `AGENTS.md` to document Miri's v2.x Agent Loop, Vision Browser Agent, multi-currency reimbursement loop, and full configuration reference, refreshes all 6 WebUI screenshots, and fixes `update_invoice` notes persistence. See [CHANGELOG.md](CHANGELOG.md#241---2026-11-28).

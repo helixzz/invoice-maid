@@ -8,7 +8,7 @@ Invoice Maid (米尔 Miri) — Self-hosted AI invoice ledger and multimodal agen
 
 ## STATUS
 
-**v2.4.1 — Refreshed README &amp; v2.4 WebUI screenshots, fixed `update_invoice` notes field persistence, 14-tool Miri Agent with Set-of-Mark VLM QR claiming, and 100% CI parity.** 811+ backend tests (100% line &amp; branch coverage), 23 Vitest unit tests, 21 Playwright E2E tests.
+**v2.4.2 — Resilient thermal-receipt QR decoding (`zxing-cpp` + `pyzbar`, EXIF transpose, illumination flattening, isotropic/directional morphological closing across dead-pixel lines, and VLM `qr_bbox_1000` guided crop+upscale retry).** 811+ backend tests (100% line &amp; branch coverage), 23 Vitest unit tests, 21 Playwright E2E tests.
 
 ## STRUCTURE
 

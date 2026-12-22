@@ -47,7 +47,7 @@ def test_qr_decoder_helpers_and_edge_cases(monkeypatch: pytest.MonkeyPatch) -> N
     assert decode_qr_urls_from_image(b"") == []
     assert decode_qr_urls_from_image(b"not-an-image") == []
 
-    # Simulate pyzbar returning non-URL + duplicate URLs + valid URL
+    # Simulate zxing-cpp + pyzbar returning non-URL, duplicates, and valid URLs
     fake_pyzbar = SimpleNamespace(
         decode=lambda _img: [
             SimpleNamespace(data=b""),
@@ -56,11 +56,14 @@ def test_qr_decoder_helpers_and_edge_cases(monkeypatch: pytest.MonkeyPatch) -> N
             SimpleNamespace(data=b"https://nnfp.jss.com.cn/inv/1"),
         ]
     )
+    fake_zxing = SimpleNamespace(read_barcodes=lambda *_a, **_kw: [])
     orig_import = qr_mod.importlib.import_module
 
     def fake_import(name: str):
         if name == "pyzbar.pyzbar":
             return fake_pyzbar
+        if name == "zxingcpp":
+            return fake_zxing
         return orig_import(name)
 
     monkeypatch.setattr(qr_mod.importlib, "import_module", fake_import)
@@ -77,12 +80,48 @@ def test_qr_decoder_helpers_and_edge_cases(monkeypatch: pytest.MonkeyPatch) -> N
     fake_pyzbar.decode = grayscale_pyzbar
     assert decode_qr_urls_from_image(_tiny_png_bytes()) == ["weixin://inv/2"]
 
-    # Empty decode on small and large (>=320px thermal-repair resize) images
+    # Simulate zxingcpp hit + tight bbox_1000 crop branch (valid & invalid bbox)
+    fake_zxing.read_barcodes = lambda *_a, **_kw: [SimpleNamespace(text="https://nnfp.jss.com.cn/zx/1")]
+    assert decode_qr_urls_from_image(_tiny_png_bytes((340, 340)), bbox_1000=[100, 100, 800, 800]) == [
+        "https://nnfp.jss.com.cn/zx/1"
+    ]
+    # Invalid bbox (zero-width) is safely ignored
+    assert decode_qr_urls_from_image(_tiny_png_bytes((340, 340)), bbox_1000=[100, 100, 102, 102]) == [
+        "https://nnfp.jss.com.cn/zx/1"
+    ]
+    assert decode_qr_urls_from_image(_tiny_png_bytes((340, 340)), bbox_1000=[900, 100, 100, 800]) == [
+        "https://nnfp.jss.com.cn/zx/1"
+    ]
+
+    # Empty decode on small and large (>=320px thermal-repair resize + tight crop) images
+    fake_zxing.read_barcodes = lambda *_a, **_kw: []
     fake_pyzbar.decode = lambda _img: []
     assert decode_qr_urls_from_image(_tiny_png_bytes()) == []
     assert decode_qr_urls_from_image(_tiny_png_bytes((340, 340))) == []
+    assert decode_qr_urls_from_image(_tiny_png_bytes((1000, 1000)), bbox_1000=[100, 100, 400, 400]) == []
 
-    # ImportError graceful degradation
+    # Both zxingcpp and pyzbar missing -> returns [] gracefully
+    def no_decoders_import(name: str):
+        if name in ("pyzbar.pyzbar", "zxingcpp"):
+            raise ImportError(name)
+        return orig_import(name)
+
+    monkeypatch.setattr(qr_mod.importlib, "import_module", no_decoders_import)
+    assert decode_qr_urls_from_image(_tiny_png_bytes()) == []
+
+    # Only pyzbar present (zxingcpp missing) -> exercises zxing_mod is None branch cleanly
+    def pyzbar_only_import(name: str):
+        if name == "zxingcpp":
+            raise ImportError(name)
+        if name == "pyzbar.pyzbar":
+            return fake_pyzbar
+        return orig_import(name)
+
+    fake_pyzbar.decode = lambda _img: [SimpleNamespace(data=b"https://nnfp.jss.com.cn/zb/only")]
+    monkeypatch.setattr(qr_mod.importlib, "import_module", pyzbar_only_import)
+    assert decode_qr_urls_from_image(_tiny_png_bytes()) == ["https://nnfp.jss.com.cn/zb/only"]
+
+    # PIL ImportError graceful degradation
     def missing_import(name: str):
         raise ImportError(name)
 
@@ -92,7 +131,7 @@ def test_qr_decoder_helpers_and_edge_cases(monkeypatch: pytest.MonkeyPatch) -> N
 
 @pytest.mark.asyncio
 async def test_analyze_receipt_photo_with_vlm_and_fallback(db, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(qr_mod, "decode_qr_urls_from_image", lambda _b: ["https://nnfp.jss.com.cn/inv/9"])
+    monkeypatch.setattr(qr_mod, "decode_qr_urls_from_image", lambda _b, **_kw: ["https://nnfp.jss.com.cn/inv/9"])
 
     class OkVisionAI:
         async def _resolve_runtime_settings(self, _db):
@@ -124,9 +163,37 @@ async def test_analyze_receipt_photo_with_vlm_and_fallback(db, monkeypatch: pyte
     assert decoded2.primary_qr_url == "https://nnfp.jss.com.cn/inv/9"
     assert decoded2.merchant_name == ""
 
-    monkeypatch.setattr(qr_mod, "decode_qr_urls_from_image", lambda _b: [])
+    monkeypatch.setattr(qr_mod, "decode_qr_urls_from_image", lambda _b, **_kw: [])
     decoded3 = await analyze_receipt_photo(db, None, b"")
     assert decoded3.primary_qr_url == ""
+
+    # VLM-guided qr_bbox_1000 retry recovers QR URL when full-frame decode returned []
+    monkeypatch.setattr(
+        qr_mod,
+        "decode_qr_urls_from_image",
+        lambda _b, bbox_1000=None: ["https://fp.bluebottle.cn/inv"] if bbox_1000 else [],
+    )
+
+    class BboxVisionAI(OkVisionAI):
+        async def _create_structured_with_fallback(self, **kwargs):
+            del kwargs
+            return ReceiptVisionSummary(
+                is_invoice_qr_receipt=True,
+                code_type="standard_qr",
+                qr_bbox_1000=[500, 300, 800, 700],
+                merchant_name="BLUE BOTTLE COFFEE",
+                amount=Decimal("122.00"),
+            )
+
+    decoded_bbox = await analyze_receipt_photo(db, BboxVisionAI(), _tiny_png_bytes())
+    assert decoded_bbox.primary_qr_url == "https://fp.bluebottle.cn/inv"
+    assert decoded_bbox.code_type == "standard_qr"
+
+    # BBox retry still returns [] -> falls back cleanly to code_type="standard_qr"
+    monkeypatch.setattr(qr_mod, "decode_qr_urls_from_image", lambda _b, bbox_1000=None: [])
+    decoded_bbox_miss = await analyze_receipt_photo(db, BboxVisionAI(), _tiny_png_bytes())
+    assert decoded_bbox_miss.primary_qr_url == ""
+    assert decoded_bbox_miss.code_type == "standard_qr"
 
     # VLM identifies WeChat Mini Program sunflower code when pyzbar returns []
     class WeChatCodeVisionAI(OkVisionAI):

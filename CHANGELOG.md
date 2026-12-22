@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [2.4.2] - 2026-12-23
+
+### Improved
+
+- **Resilient thermal-receipt QR decoding (`app/services/qr_receipt_decoder.py`, `backend/pyproject.toml`)**:
+  - Added `zxing-cpp>=2.2.0` (with `try_rotate`, `try_downscale`, `try_invert`) as the primary decoder alongside `pyzbar` fallback.
+  - Added EXIF orientation transpose, local background-division illumination flattening (for shadows/glare), multi-radius isotropic morphological closing (`close3` / `close5`), and horizontal/vertical directional closing passes to bridge 1–6 px vertical or horizontal thermal print-head dead-pixel lines.
+  - Added VLM-guided `qr_bbox_1000` tight crop + 2×/3× bicubic upscale + heavy morphological repair (`close7` / `close9`) retry when a small or tilted square QR code fails full-frame decoding.
+
 ## [2.4.1] - 2026-11-28
 
 ### Changed

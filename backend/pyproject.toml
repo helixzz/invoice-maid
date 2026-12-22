@@ -1,6 +1,6 @@
 [project]
 name = "invoice-maid"
-version = "2.4.1"
+version = "2.4.2"
 description = "AI-powered invoice extraction service"
 requires-python = ">=3.11"
 dependencies = [
@@ -38,6 +38,7 @@ dependencies = [
 full = [
     "sqlite-vec>=0.1.6",
     "pyzbar>=0.1.9",
+    "zxing-cpp>=2.2.0",
     "easyofd>=0.5.6",
 ]
 dev = [

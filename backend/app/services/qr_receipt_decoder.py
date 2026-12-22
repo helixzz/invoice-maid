@@ -40,6 +40,12 @@ class ReceiptVisionSummary(BaseModel):
             "'standard_qr' for normal square QR codes, or 'no_code' if none visible."
         ),
     )
+    qr_bbox_1000: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Optional [ymin, xmin, ymax, xmax] bounding box of the invoice QR code normalized to 0..1000."
+        ),
+    )
     merchant_name: str = Field(default="", description="Merchant / store name if visible.")
     amount: Decimal | None = Field(default=None, description="Consumption total amount if visible.")
     currency: str = Field(default="CNY", description="ISO 4217 currency code.")
@@ -68,53 +74,169 @@ def is_wechat_only_url(url: str) -> bool:
     return any(hint in lowered for hint in WECHAT_ONLY_HINTS)
 
 
-def decode_qr_urls_from_image(image_bytes: bytes) -> list[str]:
-    """Extract URL QR codes from a receipt photo using Pillow + pyzbar with contrast/scale fallbacks."""
+def _load_decoders() -> tuple[Any, Any, Any, Any | None, Any | None]:
+    """Load PIL helpers and available QR decoders (pyzbar and/or zxingcpp)."""
+    pil_image = importlib.import_module("PIL.Image")
+    pil_ops = importlib.import_module("PIL.ImageOps")
+    pil_filter = importlib.import_module("PIL.ImageFilter")
+
+    pyzbar_mod: Any | None = None
+    zxing_mod: Any | None = None
+    try:
+        pyzbar_mod = importlib.import_module("pyzbar.pyzbar")
+    except ImportError:
+        pyzbar_mod = None
+    try:
+        zxing_mod = importlib.import_module("zxingcpp")
+    except ImportError:
+        zxing_mod = None
+    return pil_image, pil_ops, pil_filter, pyzbar_mod, zxing_mod
+
+
+def _decode_with_engines(candidate: Any, pyzbar_mod: Any | None, zxing_mod: Any | None) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _collect(raw_text: str) -> None:
+        raw = raw_text.strip()
+        if raw and raw.lower().startswith(("http://", "https://", "weixin://")) and raw not in seen:
+            seen.add(raw)
+            urls.append(raw)
+
+    if zxing_mod is not None:
+        try:
+            for item in zxing_mod.read_barcodes(
+                candidate,
+                try_rotate=True,
+                try_downscale=True,
+                try_invert=True,
+            ):
+                _collect(getattr(item, "text", "") or "")
+        except Exception:  # pragma: no cover - defensive zxingcpp image format edge
+            pass
+
+    if not urls and pyzbar_mod is not None:
+        for obj in pyzbar_mod.decode(candidate):
+            _collect((obj.data or b"").decode("utf-8", errors="ignore"))
+
+    return urls
+
+
+def _flatten_illumination(gray: Any, pil_image: Any, pil_filter: Any) -> Any:
+    """Normalize uneven shadows/glare on thermal paper via local background division."""
+    radius = max(12, min(gray.size) // 25)
+    bg = gray.filter(pil_filter.GaussianBlur(radius=radius))
+    g_bytes = gray.tobytes()
+    b_bytes = bg.tobytes()
+    norm = bytes(min(255, (g * 235) // max(b, 20)) for g, b in zip(g_bytes, b_bytes))
+    return pil_image.frombytes("L", gray.size, norm)
+
+
+def _build_repair_candidates(
+    img: Any,
+    pil_image: Any,
+    pil_ops: Any,
+    pil_filter: Any,
+    *,
+    is_tight_crop: bool = False,
+) -> list[Any]:
+    """Build multi-pass repair images handling thermal missing lines, low contrast, and small QRs."""
+    candidates: list[Any] = [img]
+    gray = img.convert("L")
+    min3 = gray.filter(pil_filter.MinFilter(3))
+    close3 = min3.filter(pil_filter.MaxFilter(3))
+    candidates.extend([gray, pil_ops.autocontrast(gray, cutoff=1), close3, min3])
+
+    flat = _flatten_illumination(gray, pil_image, pil_filter)
+    flat_ac = pil_ops.autocontrast(flat, cutoff=2)
+    flat_close3 = flat_ac.filter(pil_filter.MinFilter(3)).filter(pil_filter.MaxFilter(3))
+    flat_close5 = flat_ac.filter(pil_filter.MinFilter(5)).filter(pil_filter.MaxFilter(5))
+    candidates.extend([flat_ac, flat_close3, flat_close5])
+
+    # Directional closing along X and Y repairs vertical/horizontal thermal print-head dead-pixel lines
+    w, h = flat_ac.size
+    if w >= 60 and h >= 60:
+        dx = (
+            flat_ac.resize((max(1, w // 2), h), pil_image.Resampling.BILINEAR)
+            .filter(pil_filter.MinFilter(3))
+            .filter(pil_filter.MaxFilter(3))
+            .resize((w, h), pil_image.Resampling.BICUBIC)
+        )
+        dy = (
+            flat_ac.resize((w, max(1, h // 2)), pil_image.Resampling.BILINEAR)
+            .filter(pil_filter.MinFilter(3))
+            .filter(pil_filter.MaxFilter(3))
+            .resize((w, h), pil_image.Resampling.BICUBIC)
+        )
+        candidates.extend([dx, dy])
+
+    if not is_tight_crop and w >= 320 and h >= 320:
+        half = flat_ac.resize((w // 2, h // 2), pil_image.Resampling.LANCZOS)
+        candidates.append(half.filter(pil_filter.MinFilter(3)).filter(pil_filter.MaxFilter(3)))
+        # Also test lower/upper half crops where receipt QRs usually sit
+        candidates.append(flat_ac.crop((0, h // 3, w, h)))
+
+    if is_tight_crop and max(w, h) <= 900:
+        scale = 3 if max(w, h) < 420 else 2
+        up = flat_ac.resize((w * scale, h * scale), pil_image.Resampling.BICUBIC)
+        candidates.extend([
+            up,
+            up.filter(pil_filter.MinFilter(7)).filter(pil_filter.MaxFilter(7)),
+            up.filter(pil_filter.MinFilter(9)).filter(pil_filter.MaxFilter(9)),
+        ])
+
+    for thresh in (165, 130):
+        candidates.append(flat_close3.point(lambda p, t=thresh: 255 if p > t else 0, mode="1"))
+
+    return candidates
+
+
+def decode_qr_urls_from_image(
+    image_bytes: bytes,
+    *,
+    bbox_1000: list[int] | None = None,
+) -> list[str]:
+    """Extract URL QR codes from a receipt photo using zxing-cpp + pyzbar with thermal-defect repair."""
     if not image_bytes:
         return []
     try:
-        pil_image = importlib.import_module("PIL.Image")
-        pil_ops = importlib.import_module("PIL.ImageOps")
-        pil_filter = importlib.import_module("PIL.ImageFilter")
-        pyzbar_mod = importlib.import_module("pyzbar.pyzbar")
+        pil_image, pil_ops, pil_filter, pyzbar_mod, zxing_mod = _load_decoders()
     except ImportError:
-        logger.warning("PIL or pyzbar unavailable — QR photo decoding disabled")
+        logger.warning("PIL unavailable — QR photo decoding disabled")
+        return []
+
+    if pyzbar_mod is None and zxing_mod is None:
+        logger.warning("Both pyzbar and zxingcpp unavailable — QR photo decoding disabled")
         return []
 
     try:
         img = pil_image.open(io.BytesIO(image_bytes))
+        img = pil_ops.exif_transpose(img)
     except Exception as exc:
         logger.warning("Failed to open receipt image for QR decoding: %s", exc)
         return []
 
-    urls: list[str] = []
-    seen: set[str] = set()
-    candidates = [img]
-    try:
-        gray = img.convert("L")
-        min3 = gray.filter(pil_filter.MinFilter(3))
-        candidates.extend([gray, pil_ops.autocontrast(gray), min3])
-        # Thermal receipt printer dead-pixel vertical line repair + multi-scale/threshold passes
-        if gray.width >= 320 and gray.height >= 320:
-            half = gray.resize((gray.width // 2, gray.height // 2), pil_image.Resampling.LANCZOS)
-            candidates.append(half.filter(pil_filter.MinFilter(3)))
-        for thresh in (165, 130):
-            candidates.append(min3.point(lambda p, t=thresh: 255 if p > t else 0, mode="1"))
-    except Exception:  # pragma: no cover - defensive
-        pass
+    is_tight_crop = False
+    if bbox_1000 and len(bbox_1000) == 4:
+        ymin, xmin, ymax, xmax = bbox_1000
+        if 0 <= ymin < ymax <= 1000 and 0 <= xmin < xmax <= 1000:
+            w, h = img.size
+            pad_x = int((xmax - xmin) * w / 1000.0 * 0.15)
+            pad_y = int((ymax - ymin) * h / 1000.0 * 0.15)
+            left = max(0, int(xmin * w / 1000.0) - pad_x)
+            top = max(0, int(ymin * h / 1000.0) - pad_y)
+            right = min(w, int(xmax * w / 1000.0) + pad_x)
+            bottom = min(h, int(ymax * h / 1000.0) + pad_y)
+            if right - left >= 20 and bottom - top >= 20:
+                img = img.crop((left, top, right, bottom))
+                is_tight_crop = True
 
+    candidates = _build_repair_candidates(img, pil_image, pil_ops, pil_filter, is_tight_crop=is_tight_crop)
     for candidate in candidates:
-        for obj in pyzbar_mod.decode(candidate):
-            raw = (obj.data or b"").decode("utf-8", errors="ignore").strip()
-            if not raw:
-                continue
-            if raw.lower().startswith(("http://", "https://", "weixin://")) and raw not in seen:
-                seen.add(raw)
-                urls.append(raw)
+        urls = _decode_with_engines(candidate, pyzbar_mod, zxing_mod)
         if urls:
-            break
-
-    return urls
+            return urls
+    return []
 
 
 async def analyze_receipt_photo(
@@ -122,7 +244,7 @@ async def analyze_receipt_photo(
     ai: Any,
     image_bytes: bytes,
 ) -> DecodedReceipt:
-    """Decode QR URL(s) and enrich merchant/amount/code_type metadata via VLM."""
+    """Decode QR URL(s) and enrich merchant/amount/code_type metadata via VLM (with bbox retry)."""
     qr_urls = decode_qr_urls_from_image(image_bytes)
     result = DecodedReceipt(
         qr_urls=qr_urls,
@@ -147,22 +269,32 @@ async def analyze_receipt_photo(
                             "Identify code_type carefully: circular sunflower-like radial dot codes are "
                             "'wechat_miniprogram_code' (微信小程序码/太阳码), normal square 3-corner-box codes are "
                             "'standard_qr', Alipay-branded codes are 'alipay_code', otherwise 'no_code'. "
-                            "Also extract merchant_name, amount, currency, receipt_date, and a concise summary."
+                            "When a square QR code is visible, also provide qr_bbox_1000 as [ymin, xmin, ymax, xmax] "
+                            "normalized 0..1000 around the QR code. "
+                            "Extract merchant_name, amount, currency, receipt_date, and a concise summary."
                         ),
                     },
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": "Extract receipt metadata and code_type as JSON."},
+                            {"type": "text", "text": "Extract receipt metadata, code_type, and qr_bbox_1000 as JSON."},
                             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
                         ],
                     },
                 ],
             )
             if not qr_urls:
-                result.code_type = vision.code_type
-                if vision.code_type == "wechat_miniprogram_code":
-                    result.is_wechat_only = True
+                # VLM-guided tight crop + 2x/3x upscale + heavy morphological repair retry!
+                if vision.code_type == "standard_qr" and len(vision.qr_bbox_1000) == 4:
+                    bbox_urls = decode_qr_urls_from_image(image_bytes, bbox_1000=vision.qr_bbox_1000)
+                    if bbox_urls:
+                        result.qr_urls = bbox_urls
+                        result.code_type = "standard_qr"
+                        result.is_wechat_only = is_wechat_only_url(bbox_urls[0])
+                if not result.qr_urls:
+                    result.code_type = vision.code_type
+                    if vision.code_type == "wechat_miniprogram_code":
+                        result.is_wechat_only = True
             result.merchant_name = (vision.merchant_name or "").strip()
             result.amount = vision.amount
             result.currency = (vision.currency or "CNY").strip().upper()[:8]
